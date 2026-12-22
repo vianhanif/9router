@@ -5,8 +5,8 @@
 // to bump only skips that backup — it does NOT break the additive auto-sync.
 //
 // Held at 3 after merging upstream v0.5.99: our 002/003 MCP migrations need it,
-// and prod already has a stored version of 3. Upstream's key-access columns
-// (apiKeys.accessRestricted/accessAllow) are additive and auto-sync without a bump.
+// and prod already has a stored version of 3. Upstream's key-access and
+// thinkingCache additions are additive and auto-sync without a bump.
 export const SCHEMA_VERSION = 3;
 
 export const PRAGMA_SQL = `
@@ -161,6 +161,16 @@ export const TABLES = {
     },
     primaryKey: "PRIMARY KEY (scope, key)",
     indexes: ["CREATE INDEX IF NOT EXISTS idx_kv_scope ON kv(scope)"],
+  },
+  thinkingCache: {
+    columns: {
+      key: "TEXT PRIMARY KEY",
+      kind: "TEXT NOT NULL",
+      expiresAt: "INTEGER NOT NULL",
+      sizeBytes: "INTEGER NOT NULL",
+      payload: "TEXT NOT NULL",
+    },
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_thinking_expiry ON thinkingCache(expiresAt, sizeBytes)"],
   },
   usageHistory: {
     columns: {

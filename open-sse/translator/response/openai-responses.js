@@ -7,105 +7,9 @@ import { FORMATS } from "../formats.js";
 import { buildChunk } from "../concerns/chunk.js";
 import { buildUsage } from "../concerns/usage.js";
 import { fallbackToolCallId } from "../concerns/toolCall.js";
+import { RESPONSES_NAMESPACES, RESPONSES_TOOL } from "../schema/blocks.js";
 import { reasoningDelta, extractReasoningText } from "../concerns/reasoning.js";
 import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, OPENAI_FINISH, MODEL_FALLBACK } from "../schema/index.js";
-
-// Namespace tools are expanded into dotted names (`collaboration.spawn_agent`) on the
-// request side. Split them back into Responses `name` + `namespace` so the client router
-// can route the tool call. Flat names pass through unchanged.
-//
-// Providers also *inject* namespace prefixes the client never declared (codex rollout
-// 01a0abe6: provider returned `functions.exec`, bare `functions` and bare `collaboration`
-// while the request declared the sub-tool names). Those are canonicalized against the tool
-// names the request actually declared — never against a guessed alias table. Unresolvable
-// names are logged and forwarded UNCHANGED (never dropped, never fabricated).
-const TOOL_NAME_PREFIX_SEPARATOR = ".";
-
-// Tool names declared by this request, indexed for canonicalization.
-// `names` = every declared tool/sub-tool, `namespaces` = declared namespace groups,
-// `subtools` = sub-tool -> its declared namespace.
-function declaredTools(state) {
-  if (state._declaredTools) return state._declaredTools;
-  const names = new Set();
-  const namespaces = new Set();
-  const subtools = new Map();
-  for (const tool of Array.isArray(state.body?.tools) ? state.body.tools : []) {
-    if (!tool) continue;
-    if (tool.type === "namespace" && Array.isArray(tool.tools)) {
-      if (tool.name) namespaces.add(tool.name);
-      for (const sub of tool.tools) {
-        if (!sub?.name) continue;
-        names.add(sub.name);
-        if (tool.name) subtools.set(sub.name, tool.name);
-      }
-    } else if (typeof tool.name === "string" && tool.name) {
-      names.add(tool.name);
-    }
-  }
-  state._declaredTools = { names, namespaces, subtools };
-  return state._declaredTools;
-}
-
-function warnUnresolvedToolName(state, emitted, reason, declared) {
-  state._warnedToolNames ||= new Set();
-  if (state._warnedToolNames.has(emitted)) return;
-  state._warnedToolNames.add(emitted);
-  console.warn(`[RESPONSES] unresolved tool-call name "${emitted}" (${reason}) — forwarding unchanged`, {
-    emitted,
-    reason,
-    declared: declared?.names ? [...declared.names] : null,
-    declaredNamespaces: declared?.namespaces ? [...declared.namespaces] : null
-  });
-}
-
-function splitToolName(name, state) {
-  if (typeof name !== "string") return { name: name || "", namespace: null };
-  const declared = declaredTools(state);
-
-  // 1. Exact match against a name this request declared -> pass through unchanged.
-  if (declared.names.has(name)) return { name, namespace: null };
-
-  // 2. Reverse-translate a name we sanitized on the way out (dots -> `__`). State-scoped
-  // first (per-request), globalThis mirror only as a legacy fallback.
-  const mapped = state?.toolNameMap?.get?.(name) || globalThis.__CB_TOOL_MAP__?.[name] || null;
-  const full = mapped || name;
-  if (mapped && full.includes(TOOL_NAME_PREFIX_SEPARATOR)) {
-    // The dotted form is ours (restored from the request's own declaration), so splitting
-    // it is authoritative rather than a guess.
-    const dot = full.indexOf(TOOL_NAME_PREFIX_SEPARATOR);
-    return {
-      name: full.slice(dot + 1),
-      namespace: full.slice(0, dot)
-    };
-  }
-
-  // 3. Declared-name canonicalization: try each dotted suffix of the emitted name. This is
-  // what absorbs provider-injected prefixes (`functions.exec` -> declared `exec`) without a
-  // hardcoded alias table — the suffix must match a name the request declared.
-  const parts = full.split(TOOL_NAME_PREFIX_SEPARATOR);
-  for (let i = 0; i < parts.length; i++) {
-    const candidate = parts.slice(i).join(TOOL_NAME_PREFIX_SEPARATOR);
-    if (!declared.names.has(candidate)) continue;
-    const ns = declared.subtools.get(candidate) || (i > 0 ? parts[i - 1] : null);
-    return { name: candidate, namespace: ns && declared.namespaces.has(ns) ? ns : null };
-  }
-
-  // 4. Flat name that is a declared namespace sub-tool (legacy __CB_NS_TOOLS__ path, for
-  // pipelines that reach here without the request body).
-  const legacyNs = globalThis.__CB_NS_TOOLS__?.[full];
-  if (legacyNs) return { name: full, namespace: legacyNs };
-
-  // 5. Bare declared namespace name (e.g. `functions`, `collaboration`): the provider
-  // emitted the group itself with no sub-tool, so there is nothing to route to.
-  if (declared.namespaces.has(full)) {
-    warnUnresolvedToolName(state, name, "emitted bare namespace name without a sub-tool", declared);
-    return { name: full, namespace: null };
-  }
-
-  // 6. No match -> structured warn, forward unchanged.
-  warnUnresolvedToolName(state, name, "no declared tool name matches", declared);
-  return { name: full, namespace: null };
-}
 
 /**
  * Translate OpenAI chunk to Responses API events
@@ -421,53 +325,81 @@ function closeMessage(state, emit, idx) {
   }
 }
 
-function isCustomTool(state, name) {
-  return !!name && state.customToolNames?.has(name);
+function extractCustomToolInput(value) {
+  if (typeof value !== "string") return typeof value?.input === "string" ? value.input : JSON.stringify(value ?? {});
+  if (!value) return value;
+  try {
+    const parsed = JSON.parse(value);
+    return typeof parsed?.input === "string" ? parsed.input : value;
+  } catch {
+    return value;
+  }
 }
 
-function extractCustomToolInput(argumentsText) {
-  if (typeof argumentsText !== "string") return "";
-  try {
-    const parsed = JSON.parse(argumentsText);
-    if (parsed && typeof parsed === "object" && typeof parsed.input === "string") return parsed.input;
-  } catch { /* incomplete or raw freeform input */ }
-  return argumentsText;
+function responsesToolCall(callId, name, args, customToolNames, toolNameMap) {
+  const identity = toolNameMap?.get(RESPONSES_NAMESPACES)?.get(name);
+  const custom = identity ? identity.type === RESPONSES_TOOL.CUSTOM : customToolNames?.has(name);
+  return {
+    type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
+    id: `${custom ? "ctc" : "fc"}_${callId}`,
+    call_id: callId,
+    name: identity?.name ?? name,
+    ...(identity && { namespace: identity.namespace }),
+    ...(custom
+      ? { input: extractCustomToolInput(args) }
+      : { arguments: typeof args === "string" ? args : JSON.stringify(args ?? {}) }),
+  };
+}
+
+export function responsesToolCalls(calls, customToolNames, toolNameMap) {
+  if (!Array.isArray(calls) || !calls.length) return [];
+  const custom = Array.isArray(customToolNames) ? new Set(customToolNames) : customToolNames;
+  return calls.map(call => {
+    const fn = call.function || {};
+    const name = toolNameMap?.get(fn.name) || fn.name || "";
+    return responsesToolCall(call.id || "", name, fn.arguments, custom, toolNameMap);
+  });
+}
+
+function startToolCall(state, emit, idx) {
+  const callId = state.funcCallIds[idx];
+  const name = state.funcNames[idx];
+  if (state.funcItemAdded[idx] || !callId || !name) return;
+  const item = responsesToolCall(callId, name, "", state.customToolNames, state.toolNameMap);
+  state.funcItemAdded[idx] = item.type;
+  emit("response.output_item.added", {
+    type: "response.output_item.added", output_index: Number(idx), item,
+  });
+  if (state.funcArgsBuf[idx] && item.type === RESPONSES_ITEM.FUNCTION_CALL) {
+    emit("response.function_call_arguments.delta", {
+      type: "response.function_call_arguments.delta", item_id: item.id,
+      output_index: Number(idx), delta: state.funcArgsBuf[idx],
+    });
+  }
 }
 
 function emitToolCall(state, emit, tc) {
   const tcIdx = tc.index ?? 0;
   const newCallId = tc.id;
   const funcName = tc.function?.name;
+  const grouped = state.toolNameMap?.has(RESPONSES_NAMESPACES);
 
-  if (funcName) state.funcNames[tcIdx] = funcName;
+  if (funcName && !state.funcItemAdded[tcIdx]) {
+    const previous = state.funcNames[tcIdx] || "";
+    state.funcNames[tcIdx] = grouped ? previous + funcName : funcName;
+  }
   if (newCallId) state.funcCallIds[tcIdx] = newCallId;
 
-  // Some compatible providers split the call id and function name across
-  // chunks. Wait for both before deciding whether this is a custom tool;
-  // otherwise an `exec` call can be irreversibly announced as function_call.
-  const callId = state.funcCallIds[tcIdx];
-  if (!state.funcItemAdded[tcIdx] && callId && state.funcNames[tcIdx]) {
-    state.funcItemAdded[tcIdx] = true;
-    const custom = isCustomTool(state, state.funcNames[tcIdx]);
-
-    emit("response.output_item.added", {
-      type: "response.output_item.added",
-      output_index: tcIdx,
-      item: {
-        id: `${custom ? "ctc" : "fc"}_${callId}`,
-        type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
-        ...(custom ? { input: "" } : { arguments: "" }),
-        call_id: callId,
-        ...splitToolName(state.funcNames[tcIdx] || "", state)
-      }
-    });
+  // Allow fragmented aliases to finish before committing to a tool type.
+  if (!grouped || tc.function?.arguments || state.funcArgsBuf[tcIdx]) {
+    startToolCall(state, emit, tcIdx);
   }
 
   if (!state.funcArgsBuf[tcIdx]) state.funcArgsBuf[tcIdx] = "";
 
   if (tc.function?.arguments) {
-    const refCallId = state.funcCallIds[tcIdx] || newCallId;
-    if (state.funcItemAdded[tcIdx] && refCallId && !isCustomTool(state, state.funcNames[tcIdx])) {
+    const refCallId = state.funcCallIds[tcIdx];
+    if (state.funcItemAdded[tcIdx] === RESPONSES_ITEM.FUNCTION_CALL && refCallId) {
       emit("response.function_call_arguments.delta", {
         type: "response.function_call_arguments.delta",
         item_id: `fc_${refCallId}`,
@@ -485,11 +417,12 @@ function emitToolCall(state, emit, tc) {
 function closeToolCall(state, emit, idx) {
   const callId = state.funcCallIds[idx];
   if (callId && !state.funcItemDone[idx]) {
+    startToolCall(state, emit, idx);
     const args = state.funcArgsBuf[idx] || "{}";
-    const custom = isCustomTool(state, state.funcNames[idx]);
+    const item = responsesToolCall(callId, state.funcNames[idx] || "", args, state.customToolNames, state.toolNameMap);
 
-    if (custom) {
-      const input = extractCustomToolInput(args);
+    if (item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
+      const input = item.input;
       emit("response.custom_tool_call_input.delta", {
         type: "response.custom_tool_call_input.delta",
         item_id: `ctc_${callId}`,
@@ -511,13 +444,6 @@ function closeToolCall(state, emit, idx) {
       });
     }
 
-    const item = {
-      id: `${custom ? "ctc" : "fc"}_${callId}`,
-      type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
-      ...(custom ? { input: extractCustomToolInput(args) } : { arguments: args }),
-      call_id: callId,
-      ...splitToolName(state.funcNames[idx] || "", state)
-    };
 
     emit("response.output_item.done", {
       type: "response.output_item.done",
